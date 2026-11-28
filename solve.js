@@ -1,20 +1,26 @@
 // Faster drop-in for makefun-diff 1.0.0 (same patch format and same Myers
 // tie-breaks as the reference; see the bounty brief).
 //
-// What is different from the reference implementation:
-//  - Lines are interned to small integers once (one Map shared by both texts),
-//    so every comparison in the search and in prefix/suffix trimming is an
-//    integer compare, not a string compare.
-//  - The Myers frontier is two Int32Arrays (oldPos per diagonal), not a linked
-//    list of path objects allocated for every diagonal of every d.
-//  - For each (d, diagonal) only two small facts are kept in triangular typed
-//    arrays: which move won (one byte) and the oldPos it reached (one int32).
-//    The edit script is rebuilt by walking those backwards, instead of
-//    carrying a component history on every candidate path.
-//  - The patch text is assembled from the same runs the reference produces:
-//    common prefix/suffix kept, deletions before insertions in each change
-//    run, hunks with 3 lines of context, runs <= 6 kept lines apart merged,
-//    "%" after a final line that has no newline.
+// v2: the front half is v1 unchanged (lines interned to integer ids via one
+// shared Map; common prefix/suffix trimmed on ids; the patch assembled from
+// the reference's own run grouping). The Myers search is rewritten:
+//
+//  - One record per (d, diagonal): reached[d] is a packed Int32Array whose
+//    slot idx holds the furthest oldPos on diagonal k = 2*idx - d. That
+//    record doubles as the frontier the next level reads (its two
+//    predecessors are slots idx-1 and idx of reached[d-1]), so a step
+//    costs two reads and one write, with no separate frontier arrays and
+//    no winning-move array: the move that won is recomputed during
+//    backtracking from the same two predecessor reaches the forward rule
+//    compared.
+//  - The two edge diagonals (k = -d and k = d, where only one move can
+//    exist) are handled outside the main loop, so the interior loop drops
+//    its per-step boundary branches.
+//  - Backtracking emits coalesced runs directly (a snake contributes one
+//    run of its full length) instead of one ops entry per line.
+//
+// Output bytes are identical to v1 (and to the reference) on every input;
+// only the search's bookkeeping changed.
 
 const KEEP = 0, DELETE = 1, INSERT = 2;
 const CONTEXT = 3;
@@ -48,78 +54,95 @@ function editRuns(a, b) {
   if (m === 0) return [{ kind: DELETE, count: n }];
 
   const maxEdit = n + m;
-  const width = 2 * maxEdit + 3;
-  const off = maxEdit + 1;
   const NONE = -2147483648;
-  let prev = new Int32Array(width).fill(NONE);
-  let cur = new Int32Array(width).fill(NONE);
-  // Per d: choice[d][k + d] is 1 when the deletion won on diagonal k, and
-  // reached[d][k + d] is the oldPos that diagonal's path ended at.
-  const choice = [];
+  // reached[d][idx] = furthest oldPos on diagonal k = 2*idx - d at level d.
+  // Each level's array is also the frontier the next level reads, so a step
+  // costs one record write and no separate frontier is kept.
   const reached = [];
 
-  // d = 0: the starting path and its snake.
   {
     let oldPos = -1, newPos = -1;
     while (oldPos + 1 < n && newPos + 1 < m && a[oldPos + 1] === b[newPos + 1]) { oldPos++; newPos++; }
-    prev[off] = oldPos;
-    choice.push(new Int8Array(1));
     reached.push(Int32Array.of(oldPos));
     if (oldPos + 1 >= n && newPos + 1 >= m) return n > 0 ? [{ kind: KEEP, count: n }] : [];
   }
 
   let D = -1;
   for (let d = 1; d <= maxEdit; d++) {
-    const ch = new Int8Array(2 * d + 1);
-    const rc = new Int32Array(2 * d + 1);
-    choice.push(ch);
+    const prc = reached[d - 1];
+    const rc = new Int32Array(d + 1);
     reached.push(rc);
-    for (let k = -d; k <= d; k += 2) {
-      const rem = prev[off + k - 1];
-      const add = prev[off + k + 1];
+    // Left edge (k = -d): only an insertion from diagonal -d+1 is possible.
+    {
+      const add = prc[0];
+      if (add !== NONE && add + d < m) {
+        let oldPos = add;
+        let newPos = oldPos + d;
+        while (oldPos + 1 < n && newPos + 1 < m && a[oldPos + 1] === b[newPos + 1]) { oldPos++; newPos++; }
+        rc[0] = oldPos;
+        if (oldPos + 1 >= n && newPos + 1 >= m) { D = d; break; }
+      } else rc[0] = NONE;
+    }
+    for (let idx = 1, k = 2 - d; idx < d; idx++, k += 2) {
+      const rem = prc[idx - 1];
+      const add = prc[idx];
       const canRemove = rem !== NONE && rem + 1 < n;
       const canAdd = add !== NONE && add - k < m;
-      if (!canRemove && !canAdd) { rc[k + d] = NONE; cur[off + k] = NONE; continue; }
+      if (!canRemove && !canAdd) { rc[idx] = NONE; continue; }
       const byDeletion = canRemove ? rem + 1 : -2;
       const byInsertion = canAdd ? add : -2;
       let oldPos;
-      if (byDeletion >= byInsertion) { oldPos = rem + 1; ch[k + d] = 1; }
-      else { oldPos = add; ch[k + d] = 0; }
-      // Snake: follow every line equal in both.
+      if (byDeletion >= byInsertion) oldPos = rem + 1;
+      else oldPos = add;
       let newPos = oldPos - k;
       while (oldPos + 1 < n && newPos + 1 < m && a[oldPos + 1] === b[newPos + 1]) { oldPos++; newPos++; }
-      cur[off + k] = oldPos;
-      rc[k + d] = oldPos;
+      rc[idx] = oldPos;
       if (oldPos + 1 >= n && newPos + 1 >= m) { D = d; break; }
     }
     if (D !== -1) break;
-    const t = prev; prev = cur; cur = t;
+    // Right edge (k = d): only a deletion from diagonal d-1 is possible.
+    {
+      const rem = prc[d - 1];
+      if (rem !== NONE && rem + 1 < n) {
+        let oldPos = rem + 1;
+        let newPos = oldPos - d;
+        while (oldPos + 1 < n && newPos + 1 < m && a[oldPos + 1] === b[newPos + 1]) { oldPos++; newPos++; }
+        rc[d] = oldPos;
+        if (oldPos + 1 >= n && newPos + 1 >= m) { D = d; }
+      } else rc[d] = NONE;
+    }
   }
   if (D === -1) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Walk the recorded moves backwards from (n, m), coalescing into runs.
-  const ops = [];
+  const rev = [];
+  const emit = (kind, count) => {
+    if (count <= 0) return;
+    const last = rev[rev.length - 1];
+    if (last && last.kind === kind) last.count += count;
+    else rev.push({ kind, count });
+  };
   let x = n, y = m;
   for (let d = D; d >= 1; d--) {
     const k = x - y;
-    const del = choice[d][k + d] === 1;
-    const pk = del ? k - 1 : k + 1;
-    const pOld = reached[d - 1][pk + (d - 1)]; // oldPos of the path extended
-    const px = pOld + 1, py = px - pk;         // that path's end, consumed counts
-    const ix = del ? px + 1 : px, iy = del ? py : py + 1; // just after the move
-    while (x > ix && y > iy) { ops.push(KEEP); x--; y--; }
-    ops.push(del ? DELETE : INSERT);
+    const idx = (k + d) / 2;
+    const prc = reached[d - 1];
+    const rem = idx > 0 ? prc[idx - 1] : NONE;
+    const add = idx < d ? prc[idx] : NONE;
+    const canRemove = rem !== NONE && rem + 1 < n;
+    const canAdd = add !== NONE && add - k < m;
+    const byDeletion = canRemove ? rem + 1 : -2;
+    const byInsertion = canAdd ? add : -2;
+    const del = byDeletion >= byInsertion;
+    const pOld = del ? rem : add;
+    const px = pOld + 1, py = px - (del ? k - 1 : k + 1);
+    const ix = del ? px + 1 : px, iy = del ? py : py + 1;
+    emit(KEEP, x - ix);
+    emit(del ? DELETE : INSERT, 1);
     x = px; y = py;
   }
-  while (x > 0 && y > 0) { ops.push(KEEP); x--; y--; }
-  const runs = [];
-  for (let i = ops.length - 1; i >= 0; i--) {
-    const kind = ops[i];
-    const last = runs[runs.length - 1];
-    if (last && last.kind === kind) last.count++;
-    else runs.push({ kind, count: 1 });
-  }
-  return runs;
+  emit(KEEP, x);
+  rev.reverse();
+  return rev;
 }
 
 function written(op, line) {
